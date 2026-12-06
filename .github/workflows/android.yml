@@ -41,8 +41,11 @@ jobs:
           node-version: 20
           cache: npm
 
+      # Use `npm install` (not `npm ci`) because package-lock.json is generated
+      # from the original package.json and may not yet include Capacitor entries.
+      # `npm install` resolves, installs, and updates the lock file in one step.
       - name: Install npm dependencies (including Capacitor)
-        run: npm ci
+        run: npm install
 
       - name: Type-check
         run: npm run typecheck
@@ -72,20 +75,15 @@ jobs:
           sdkmanager \
             "platform-tools" \
             "platforms;android-34" \
-            "build-tools;34.0.0" \
-            "ndk;25.2.9519653"
+            "build-tools;34.0.0"
 
       # ── 4. Capacitor scaffold ────────────────────────────────────────────────
-      # Capacitor requires the android/ directory to exist in the repo.
-      # We generate it here from scratch so the repo stays lean (no checked-in
-      # Gradle wrapper binaries, generated Java, etc.) and every build starts
-      # from a clean, reproducible state.
+      # The android/ directory is generated fresh on every run so the repo stays
+      # lean (no Gradle wrapper binaries, generated Java stubs, or the 50+ MB of
+      # SDK copies that cap sync writes).
       - name: Scaffold Capacitor Android project
         run: |
-          # cap add android creates android/ and installs plugin stubs
           npx cap add android
-          # cap sync copies dist/ into android/app/src/main/assets/public
-          # and writes the Capacitor bridge
           npx cap sync android
 
       # ── 5. Offline asset verification ───────────────────────────────────────
@@ -97,17 +95,19 @@ jobs:
             exit 1
           fi
           echo "✅ Web assets found in $ASSET_DIR"
-          echo "Asset sizes:"
-          du -sh "$ASSET_DIR"/*  2>/dev/null | head -20
+          echo ""
+          echo "Asset listing:"
+          du -sh "$ASSET_DIR"/* 2>/dev/null | head -30
+          echo ""
+          echo "Total bundled size:"
+          du -sh "$ASSET_DIR"
 
       # ── 6. Configure signing (debug keystore — no secrets required) ──────────
       # A debug APK signed with the well-known Android debug key is installable
-      # on any device with "Install from unknown sources" enabled.  For a
-      # release build, replace this step with your own keystore secrets.
-      - name: Use debug keystore for signing
+      # on any device with "Install from unknown sources" enabled.
+      - name: Ensure debug keystore exists
         run: |
           mkdir -p "$HOME/.android"
-          # Generate a fresh debug keystore if one does not exist in the cache
           if [ ! -f "$HOME/.android/debug.keystore" ]; then
             keytool -genkey -v \
               -keystore "$HOME/.android/debug.keystore" \
@@ -120,7 +120,7 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
             echo "✅ Debug keystore generated"
           else
-            echo "✅ Debug keystore found in cache"
+            echo "✅ Debug keystore already in cache"
           fi
 
       # ── 7. Gradle build ──────────────────────────────────────────────────────
@@ -131,32 +131,33 @@ jobs:
         working-directory: android
         env:
           GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2"
-          ANDROID_HOME: ${{ env.ANDROID_HOME }}
         run: |
           ./gradlew assembleDebug \
             --no-daemon \
-            --stacktrace \
-            -Pandroid.useAndroidX=true
+            --stacktrace
 
-      # ── 8. Locate & rename APK ───────────────────────────────────────────────
+      # ── 8. Locate, verify & rename APK ──────────────────────────────────────
       - name: Locate built APK
         id: apk
         run: |
-          APK=$(find android -name "*.apk" | head -1)
+          APK=$(find android -name "*.apk" -not -path "*/intermediates/*" | head -1)
           if [ -z "$APK" ]; then
             echo "ERROR: No APK found after Gradle build."
+            find android -name "*.apk" || echo "No .apk files anywhere under android/"
             exit 1
           fi
+          SIZE=$(du -sh "$APK" | cut -f1)
           echo "path=$APK" >> "$GITHUB_OUTPUT"
-          echo "✅ APK: $APK ($(du -sh "$APK" | cut -f1))"
+          echo "size=$SIZE"  >> "$GITHUB_OUTPUT"
+          echo "✅ APK: $APK ($SIZE)"
 
-      - name: Rename APK to include version
+      - name: Rename APK with version and commit SHA
         id: renamed
         run: |
           VERSION="0.1.0"
           SUFFIX="${{ github.event.inputs.version_suffix }}"
-          SHA="${{ github.sha }}"
-          SHORT="${SHA:0:7}"
+          SHORT="${{ github.sha }}"
+          SHORT="${SHORT:0:7}"
           if [ -n "$SUFFIX" ]; then
             NAME="MicroLearning-${VERSION}-${SUFFIX}-${SHORT}-debug.apk"
           else
@@ -164,11 +165,11 @@ jobs:
           fi
           cp "${{ steps.apk.outputs.path }}" "$NAME"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          echo "✅ Renamed to $NAME"
+          echo "✅ Renamed to: $NAME"
           ls -lh "$NAME"
 
-      # ── 9. Upload APK as workflow artefact ───────────────────────────────────
-      - name: Upload APK artefact
+      # ── 9. Upload APK as workflow artifact ───────────────────────────────────
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.renamed.outputs.name }}
@@ -177,16 +178,17 @@ jobs:
           if-no-files-found: error
 
       # ── 10. Build summary ────────────────────────────────────────────────────
-      - name: Print build summary
+      - name: Write build summary
+        if: always()
         run: |
-          echo "## 🤖 Android APK Build Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "## 🤖 Android APK Build" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
           echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
-          echo "| APK name | \`${{ steps.renamed.outputs.name }}\` |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| APK size | $(du -sh "${{ steps.renamed.outputs.name }}" | cut -f1) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| APK | \`${{ steps.renamed.outputs.name }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Size | ${{ steps.apk.outputs.size }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Commit | \`${{ github.sha }}\` |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Branch | \`${{ github.ref_name }}\` |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Offline capable | ✅ All assets bundled — no network required |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Offline | ✅ All assets bundled in APK — no network required |" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Download the APK from the **Artifacts** section of this run." >> "$GITHUB_STEP_SUMMARY"
+          echo "→ Download the APK from the **Artifacts** section above." >> "$GITHUB_STEP_SUMMARY"

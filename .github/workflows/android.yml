@@ -1,0 +1,192 @@
+name: Android APK Build
+
+# Triggers: push to main or manual dispatch (re-run a build anytime)
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**.md'
+      - '.github/workflows/checks.yml'
+      - '.github/workflows/deploy.yml'
+  workflow_dispatch:
+    inputs:
+      version_suffix:
+        description: 'Optional version suffix (e.g. beta1)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write   # needed to upload APK as a release asset if desired
+
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-apk:
+    name: Build offline Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      # ── 1. Source ────────────────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── 2. Node / web build ──────────────────────────────────────────────────
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install npm dependencies (including Capacitor)
+        run: npm ci
+
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Build web bundle (Vite → dist/)
+        run: npm run build
+
+      # ── 3. Java / Android SDK ────────────────────────────────────────────────
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licences
+        run: yes | sdkmanager --licenses || true
+
+      - name: Install required Android SDK components
+        run: |
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "ndk;25.2.9519653"
+
+      # ── 4. Capacitor scaffold ────────────────────────────────────────────────
+      # Capacitor requires the android/ directory to exist in the repo.
+      # We generate it here from scratch so the repo stays lean (no checked-in
+      # Gradle wrapper binaries, generated Java, etc.) and every build starts
+      # from a clean, reproducible state.
+      - name: Scaffold Capacitor Android project
+        run: |
+          # cap add android creates android/ and installs plugin stubs
+          npx cap add android
+          # cap sync copies dist/ into android/app/src/main/assets/public
+          # and writes the Capacitor bridge
+          npx cap sync android
+
+      # ── 5. Offline asset verification ───────────────────────────────────────
+      - name: Verify web assets are present in Android project
+        run: |
+          ASSET_DIR="android/app/src/main/assets/public"
+          if [ ! -f "$ASSET_DIR/index.html" ]; then
+            echo "ERROR: index.html missing from Android assets — cap sync may have failed."
+            exit 1
+          fi
+          echo "✅ Web assets found in $ASSET_DIR"
+          echo "Asset sizes:"
+          du -sh "$ASSET_DIR"/*  2>/dev/null | head -20
+
+      # ── 6. Configure signing (debug keystore — no secrets required) ──────────
+      # A debug APK signed with the well-known Android debug key is installable
+      # on any device with "Install from unknown sources" enabled.  For a
+      # release build, replace this step with your own keystore secrets.
+      - name: Use debug keystore for signing
+        run: |
+          mkdir -p "$HOME/.android"
+          # Generate a fresh debug keystore if one does not exist in the cache
+          if [ ! -f "$HOME/.android/debug.keystore" ]; then
+            keytool -genkey -v \
+              -keystore "$HOME/.android/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "✅ Debug keystore generated"
+          else
+            echo "✅ Debug keystore found in cache"
+          fi
+
+      # ── 7. Gradle build ──────────────────────────────────────────────────────
+      - name: Make Gradle wrapper executable
+        run: chmod +x android/gradlew
+
+      - name: Build debug APK
+        working-directory: android
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.workers.max=2"
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+        run: |
+          ./gradlew assembleDebug \
+            --no-daemon \
+            --stacktrace \
+            -Pandroid.useAndroidX=true
+
+      # ── 8. Locate & rename APK ───────────────────────────────────────────────
+      - name: Locate built APK
+        id: apk
+        run: |
+          APK=$(find android -name "*.apk" | head -1)
+          if [ -z "$APK" ]; then
+            echo "ERROR: No APK found after Gradle build."
+            exit 1
+          fi
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+          echo "✅ APK: $APK ($(du -sh "$APK" | cut -f1))"
+
+      - name: Rename APK to include version
+        id: renamed
+        run: |
+          VERSION="0.1.0"
+          SUFFIX="${{ github.event.inputs.version_suffix }}"
+          SHA="${{ github.sha }}"
+          SHORT="${SHA:0:7}"
+          if [ -n "$SUFFIX" ]; then
+            NAME="MicroLearning-${VERSION}-${SUFFIX}-${SHORT}-debug.apk"
+          else
+            NAME="MicroLearning-${VERSION}-${SHORT}-debug.apk"
+          fi
+          cp "${{ steps.apk.outputs.path }}" "$NAME"
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "✅ Renamed to $NAME"
+          ls -lh "$NAME"
+
+      # ── 9. Upload APK as workflow artefact ───────────────────────────────────
+      - name: Upload APK artefact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.renamed.outputs.name }}
+          path: ${{ steps.renamed.outputs.name }}
+          retention-days: 30
+          if-no-files-found: error
+
+      # ── 10. Build summary ────────────────────────────────────────────────────
+      - name: Print build summary
+        run: |
+          echo "## 🤖 Android APK Build Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Field | Value |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|-------|-------|" >> "$GITHUB_STEP_SUMMARY"
+          echo "| APK name | \`${{ steps.renamed.outputs.name }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| APK size | $(du -sh "${{ steps.renamed.outputs.name }}" | cut -f1) |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Commit | \`${{ github.sha }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Branch | \`${{ github.ref_name }}\` |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Offline capable | ✅ All assets bundled — no network required |" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Download the APK from the **Artifacts** section of this run." >> "$GITHUB_STEP_SUMMARY"

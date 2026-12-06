@@ -1,6 +1,5 @@
 name: Android APK Build
 
-# Triggers: push to main or manual dispatch (re-run a build anytime)
 on:
   push:
     branches:
@@ -17,7 +16,7 @@ on:
         default: ''
 
 permissions:
-  contents: write   # needed to upload APK as a release asset if desired
+  contents: write
 
 concurrency:
   group: android-${{ github.ref }}
@@ -41,10 +40,7 @@ jobs:
           node-version: 20
           cache: npm
 
-      # Use `npm install` (not `npm ci`) because package-lock.json is generated
-      # from the original package.json and may not yet include Capacitor entries.
-      # `npm install` resolves, installs, and updates the lock file in one step.
-      - name: Install npm dependencies (including Capacitor)
+      - name: Install npm dependencies
         run: npm install
 
       - name: Type-check
@@ -56,7 +52,7 @@ jobs:
       - name: Build web bundle (Vite → dist/)
         run: npm run build
 
-      # ── 3. Java / Android SDK ────────────────────────────────────────────────
+      # ── 3. Java ──────────────────────────────────────────────────────────────
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -64,47 +60,48 @@ jobs:
           distribution: temurin
           cache: gradle
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Accept Android SDK licences
-        run: yes | sdkmanager --licenses || true
-
-      - name: Install required Android SDK components
+      # ── 4. Android SDK ───────────────────────────────────────────────────────
+      # The ubuntu-latest runner ships the Android SDK at $ANDROID_HOME
+      # (typically /usr/local/lib/android/sdk). We install only what is missing
+      # using the sdkmanager that is already on PATH, without going through the
+      # android-actions/setup-android action which tries to install the obsolete
+      # "tools" package and fails on current SDK repositories.
+      - name: Install Android SDK components
         run: |
-          sdkmanager \
+          # The runner's cmdline-tools path varies; find it reliably.
+          SDKMANAGER=$(find "$ANDROID_HOME" -name sdkmanager -type f | head -1)
+          echo "Using sdkmanager: $SDKMANAGER"
+
+          # Accept all licences non-interactively.
+          yes | "$SDKMANAGER" --licenses 2>/dev/null || true
+
+          # Install the platform and build-tools we need.
+          "$SDKMANAGER" \
             "platform-tools" \
             "platforms;android-34" \
             "build-tools;34.0.0"
 
-      # ── 4. Capacitor scaffold ────────────────────────────────────────────────
-      # The android/ directory is generated fresh on every run so the repo stays
-      # lean (no Gradle wrapper binaries, generated Java stubs, or the 50+ MB of
-      # SDK copies that cap sync writes).
+          echo "✅ Android SDK components installed"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+
+      # ── 5. Capacitor scaffold ────────────────────────────────────────────────
       - name: Scaffold Capacitor Android project
         run: |
           npx cap add android
           npx cap sync android
 
-      # ── 5. Offline asset verification ───────────────────────────────────────
-      - name: Verify web assets are present in Android project
+      # ── 6. Offline asset verification ───────────────────────────────────────
+      - name: Verify web assets in Android project
         run: |
           ASSET_DIR="android/app/src/main/assets/public"
           if [ ! -f "$ASSET_DIR/index.html" ]; then
-            echo "ERROR: index.html missing from Android assets — cap sync may have failed."
+            echo "ERROR: index.html missing — cap sync may have failed."
             exit 1
           fi
-          echo "✅ Web assets found in $ASSET_DIR"
-          echo ""
-          echo "Asset listing:"
-          du -sh "$ASSET_DIR"/* 2>/dev/null | head -30
-          echo ""
-          echo "Total bundled size:"
+          echo "✅ Web assets present in $ASSET_DIR"
           du -sh "$ASSET_DIR"
 
-      # ── 6. Configure signing (debug keystore — no secrets required) ──────────
-      # A debug APK signed with the well-known Android debug key is installable
-      # on any device with "Install from unknown sources" enabled.
+      # ── 7. Debug keystore ────────────────────────────────────────────────────
       - name: Ensure debug keystore exists
         run: |
           mkdir -p "$HOME/.android"
@@ -120,10 +117,10 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
             echo "✅ Debug keystore generated"
           else
-            echo "✅ Debug keystore already in cache"
+            echo "✅ Debug keystore found in cache"
           fi
 
-      # ── 7. Gradle build ──────────────────────────────────────────────────────
+      # ── 8. Gradle build ──────────────────────────────────────────────────────
       - name: Make Gradle wrapper executable
         run: chmod +x android/gradlew
 
@@ -136,14 +133,14 @@ jobs:
             --no-daemon \
             --stacktrace
 
-      # ── 8. Locate, verify & rename APK ──────────────────────────────────────
+      # ── 9. Locate, rename & upload APK ──────────────────────────────────────
       - name: Locate built APK
         id: apk
         run: |
-          APK=$(find android -name "*.apk" -not -path "*/intermediates/*" | head -1)
+          APK=$(find android/app/build/outputs/apk -name "*.apk" | head -1)
           if [ -z "$APK" ]; then
-            echo "ERROR: No APK found after Gradle build."
-            find android -name "*.apk" || echo "No .apk files anywhere under android/"
+            echo "ERROR: No APK found."
+            find android -name "*.apk" || true
             exit 1
           fi
           SIZE=$(du -sh "$APK" | cut -f1)
@@ -151,7 +148,7 @@ jobs:
           echo "size=$SIZE"  >> "$GITHUB_OUTPUT"
           echo "✅ APK: $APK ($SIZE)"
 
-      - name: Rename APK with version and commit SHA
+      - name: Rename APK
         id: renamed
         run: |
           VERSION="0.1.0"
@@ -165,10 +162,8 @@ jobs:
           fi
           cp "${{ steps.apk.outputs.path }}" "$NAME"
           echo "name=$NAME" >> "$GITHUB_OUTPUT"
-          echo "✅ Renamed to: $NAME"
-          ls -lh "$NAME"
+          echo "✅ $NAME  ($(du -sh "$NAME" | cut -f1))"
 
-      # ── 9. Upload APK as workflow artifact ───────────────────────────────────
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
@@ -189,6 +184,6 @@ jobs:
           echo "| Size | ${{ steps.apk.outputs.size }} |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Commit | \`${{ github.sha }}\` |" >> "$GITHUB_STEP_SUMMARY"
           echo "| Branch | \`${{ github.ref_name }}\` |" >> "$GITHUB_STEP_SUMMARY"
-          echo "| Offline | ✅ All assets bundled in APK — no network required |" >> "$GITHUB_STEP_SUMMARY"
+          echo "| Offline | ✅ All assets bundled — no network required |" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "→ Download the APK from the **Artifacts** section above." >> "$GITHUB_STEP_SUMMARY"
+          echo "→ Download from the **Artifacts** section above." >> "$GITHUB_STEP_SUMMARY"
